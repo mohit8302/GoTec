@@ -5,7 +5,7 @@ A personal AI assistant that watches your inbox in the background, works out whi
 - **Frontend:** React (Vite), a single chat page, live over WebSocket
 - **Backend:** FastAPI (Python, asyncio)
 - **Email:** a custom **MCP server** (Gmail over IMAP/SMTP), used by the backend as an MCP client over stdio
-- **LLM:** Claude (`claude-opus-5-5`) via the official `anthropic` SDK
+- **LLM:** pluggable: **Google Gemini** (`gemini-2.5-flash`, free tier, `google-genai` SDK) or **Claude** (`claude-opus-5-5`, `anthropic` SDK), chosen in `.env`
 - **Storage:** SQLite
 
 ---
@@ -31,7 +31,7 @@ A personal AI assistant that watches your inbox in the background, works out whi
 ### Prerequisites
 - Python 3.11+ and Node 18+
 - A **test** Gmail account with 2-Step Verification and an [App Password](https://myaccount.google.com/apppasswords) (IMAP is on by default in Gmail)
-- A Claude API key from [console.anthropic.com](https://console.anthropic.com)
+- An LLM key: a free **Gemini** key from [aistudio.google.com/apikey](https://aistudio.google.com/apikey) (`GEMINI_API_KEY`), **or** a Claude key from [console.anthropic.com](https://console.anthropic.com) (`ANTHROPIC_API_KEY`)
 
 ### Install
 ```bash
@@ -42,7 +42,7 @@ python -m venv .venv
 source .venv/Scripts/activate      # Windows Git Bash  (macOS/Linux: source .venv/bin/activate)
 pip install -r requirements.txt
 
-cp .env.example .env               # then fill in EMAIL_ADDRESS, EMAIL_APP_PASSWORD, ANTHROPIC_API_KEY
+cp .env.example .env               # then fill in EMAIL_ADDRESS, EMAIL_APP_PASSWORD and GEMINI_API_KEY (or ANTHROPIC_API_KEY)
 
 cd frontend && npm install && npm run build && cd ..
 ```
@@ -95,9 +95,9 @@ On first start the watcher records the newest existing email as a **baseline**, 
 | `mcp_server/server.py` | **MCP server** (official `mcp` SDK). Tools: `list_new_emails`, `get_email`, `search_emails` (Gmail syntax), `get_thread`, `create_draft`, `send_email`. Works on Gmail's *All Mail* so UIDs and thread IDs are stable. |
 | `backend/mcp_client.py` | Long-lived MCP client over stdio. Auto-reconnects with backoff, retries transient failures, and raises a clean `ToolCallError` for tool-reported errors. |
 | `backend/watcher.py` | Background poller. Asks MCP only for UIDs above the last seen one, so an idle poll costs one header fetch and **zero tokens**. A rule filter drops no-reply senders, newsletters and your own sent mail before any LLM call. |
-| `backend/llm.py` | **Triage.** One structured-output Claude call per relevant email (`messages.parse` with a Pydantic schema): actionable?, title, summary, deadline, priority, suggested action, *which existing task this belongs to*, *does it resolve it*. |
+| `backend/llm.py` | **Triage** + provider switch. One structured-output LLM call per relevant email, constrained to a Pydantic schema (Gemini JSON mode / Claude `messages.parse`): actionable?, title, summary, deadline, priority, suggested action, *which existing task this belongs to*, *does it resolve it*. |
 | `backend/triage.py` | **Decision rules** that turn the triage result into DB changes and alerts (see §4). |
-| `backend/agent.py` | **Chat agent.** A manual tool-use loop with 6 tools: search/read email, read threads, list/update tasks, `propose_email`. |
+| `backend/agent.py` | **Chat agent.** A manual tool-use loop (one implementation per provider, same tools and rules) with 6 tools: search/read email, read threads, list/update tasks, `propose_email`. |
 | `backend/reminders.py` | Deadline reminders, sent once per task per deadline. No LLM. |
 | `backend/realtime.py` | WebSocket hub. Every assistant message is saved *and* pushed to open pages, which is what makes it proactive. |
 | `backend/db.py` | SQLite: `emails` (processing state), `tasks` (open/done/dismissed), `chat_messages` (the single session), `kv` (watermark, reminder flags). |
@@ -133,7 +133,9 @@ The chat agent has **no tool that sends email or writes to Gmail**. `propose_ema
 **5. Proactivity = background loops + server push.**
 The watcher and reminder loops run inside the FastAPI process, and a WebSocket pushes their messages to the page the moment they're created. History is in SQLite, so a reload shows everything.
 
-**6. MCP as the only email boundary.**
+**6. Provider-agnostic LLM layer.** Prompts, the triage schema, the tools and all the rules are shared; only the API call differs. `LLM_PROVIDER=gemini|anthropic` switches between them, so the free Gemini tier can be used for development and demos.
+
+**7. MCP as the only email boundary.**
 The backend never talks IMAP/SMTP directly. Everything goes through MCP tools, so the email provider could be swapped by replacing the MCP server.
 
 ---
@@ -156,7 +158,7 @@ The backend never talks IMAP/SMTP directly. Everything goes through MCP tools, s
 **Tokens, latency and unnecessary calls**
 - **Zero LLM calls** when nothing is new: the watcher compares UIDs, and reminders are pure SQL.
 - A rule filter skips automated senders and your own mail before the LLM.
-- Triage uses **one** call per email with `effort: low`, a fixed JSON schema (no retries for bad JSON), and capped input: 6 thread messages, 1,200 chars each, 20 tasks.
+- Triage uses **one** call per email (`effort: low` on Claude, low temperature on Gemini), a fixed JSON schema (no retries for bad JSON), and capped input: 6 thread messages, 1,200 chars each, 20 tasks.
 - Email bodies are capped at the MCP server (4,000 chars, or 1,500 per message in threads).
 - The chat agent uses bounded history (20 messages), tool results truncated to 6,000 chars, and a hard cap of 8 tool rounds. The stable part of the system prompt is marked for prompt caching, with the changing part (time, tasks) placed after it.
 - Token usage is logged per triage call.
@@ -171,6 +173,7 @@ The backend never talks IMAP/SMTP directly. Everything goes through MCP tools, s
 - **Deadline parsing comes from the LLM.** Ambiguous dates ("next Friday") are resolved against the current time and can occasionally be wrong. The deadline is shown so the user can catch it.
 - **Plain-text rendering.** Chat rendering supports only bold text and line breaks, by design: no HTML is injected.
 - **SQLite with one chat session**, per the brief. It isn't designed for concurrent users.
+- **Gemini free tier** has per-minute request limits (the chat shows a friendly message on HTTP 429), and Google may use free-tier prompts to improve its models, so use a test inbox.
 - **Chat history is bounded.** The agent sees the last 20 messages; older context is available through tasks and email search, not through the raw chat.
 
 ---

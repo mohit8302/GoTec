@@ -14,20 +14,49 @@ import os
 from datetime import datetime
 from typing import Literal
 
-import anthropic
 from pydantic import BaseModel, Field
 
 log = logging.getLogger("llm")
 
-MODEL = os.getenv("LLM_MODEL", "claude-opus-5-5")
-TRIAGE_EFFORT = os.getenv("TRIAGE_EFFORT", "low")   # triage is simple: low effort = fast + cheap
+# Provider: "gemini" (free tier) or "anthropic". Defaults to gemini when GEMINI_API_KEY is set.
+PROVIDER = (os.getenv("LLM_PROVIDER") or ("gemini" if os.getenv("GEMINI_API_KEY") else "anthropic")).lower()
+MODEL = os.getenv("LLM_MODEL") or ("gemini-2.5-flash" if PROVIDER == "gemini" else "claude-opus-5-5")
+# Gemini free tier is often overloaded (503) or rate limited (429): try these next, in order
+GEMINI_FALLBACKS = [m.strip() for m in os.getenv(
+    "GEMINI_FALLBACK_MODELS",
+    "gemini-3.1-flash-lite,gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.5-flash").split(",") if m.strip()]
+_RETRY_CODES = {404, 429, 500, 503, 504}
+TRIAGE_EFFORT = os.getenv("TRIAGE_EFFORT", "low")   # Claude only: triage is simple, low effort = fast + cheap
 
 MAX_THREAD_MSGS = 6      # only the latest messages of a thread go to the LLM
 MAX_CHARS_PER_MSG = 1200
 MAX_OPEN_TASKS = 20
 
-# Reads ANTHROPIC_API_KEY from env/.env, or an `ant auth login` profile
-_client = anthropic.AsyncAnthropic()
+_clients: dict = {}
+
+
+def anthropic_client():
+    """Reads ANTHROPIC_API_KEY from env/.env, or an `ant auth login` profile."""
+    if "anthropic" not in _clients:
+        import anthropic
+        _clients["anthropic"] = anthropic.AsyncAnthropic()
+    return _clients["anthropic"]
+
+
+def gemini_client():
+    """Reads GEMINI_API_KEY from env/.env (free key: https://aistudio.google.com/apikey)."""
+    if "gemini" not in _clients:
+        from google import genai
+        from google.genai import types
+        _clients["gemini"] = genai.Client(
+            api_key=os.getenv("GEMINI_API_KEY"),
+            # Fail fast (1 try, 30s timeout) - gemini_generate does the retrying by switching models
+            http_options=types.HttpOptions(
+                timeout=30_000,
+                retry_options=types.HttpRetryOptions(attempts=1),
+            ),
+        )
+    return _clients["gemini"]
 
 
 class TriageResult(BaseModel):
@@ -80,9 +109,66 @@ def _build_prompt(email: dict, thread: list[dict], open_tasks: list[dict]) -> st
     return "\n\n=====\n\n".join(parts)
 
 
+async def gemini_generate(contents, config, prefer: str | None = None):
+    """Call Gemini, falling back to the next model on overload / rate limit / missing model.
+    Returns (response, model_used) so a multi-step agent loop can stick to one model."""
+    from google.genai import errors
+
+    import asyncio
+    import httpx
+
+    models = list(dict.fromkeys([prefer or MODEL, MODEL, *GEMINI_FALLBACKS]))
+    last: Exception | None = None
+    for attempt in range(2):                      # two passes over the whole chain
+        for m in models:
+            try:
+                resp = await gemini_client().aio.models.generate_content(model=m, contents=contents, config=config)
+                return resp, m
+            except errors.APIError as e:
+                if e.code not in _RETRY_CODES:
+                    raise
+                log.warning("Gemini %s unavailable (%s) - trying next model", m, e.code)
+                last = e
+            except (httpx.TimeoutException, httpx.TransportError) as e:
+                log.warning("Gemini %s timed out / network error - trying next model", m)
+                last = e
+        if attempt == 0:
+            await asyncio.sleep(3)
+    raise last
+
+
 async def triage(email: dict, thread: list[dict], open_tasks: list[dict]) -> TriageResult:
     """Classify one email. Raises on API failure so the caller can mark the email as 'error'."""
-    response = await _client.messages.parse(
+    if PROVIDER == "gemini":
+        return await _triage_gemini(email, thread, open_tasks)
+    return await _triage_anthropic(email, thread, open_tasks)
+
+
+async def _triage_gemini(email: dict, thread: list[dict], open_tasks: list[dict]) -> TriageResult:
+    from google.genai import types
+
+    response, used = await gemini_generate(
+        _build_prompt(email, thread, open_tasks),
+        types.GenerateContentConfig(
+            system_instruction=SYSTEM_PROMPT,
+            response_mime_type="application/json",
+            response_schema=TriageResult,     # JSON mode constrained to our schema
+            temperature=0.1,
+        ),
+    )
+    u = response.usage_metadata
+    if u:
+        log.info("Triage uid=%s  model=%s tokens in=%s out=%s", email.get("uid"), used,
+                 u.prompt_token_count, u.candidates_token_count)
+    if isinstance(response.parsed, TriageResult):
+        return response.parsed
+    if not response.text:
+        raise RuntimeError(f"Triage got no output for uid {email.get('uid')} ({response.prompt_feedback})")
+    return TriageResult.model_validate_json(response.text)   # validate ourselves as a fallback
+
+
+async def _triage_anthropic(email: dict, thread: list[dict], open_tasks: list[dict]) -> TriageResult:
+    response = await anthropic_client().messages.parse(
         model=MODEL,
         max_tokens=4000,
         output_config={"effort": TRIAGE_EFFORT},

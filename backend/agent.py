@@ -13,10 +13,8 @@ import json
 import logging
 from datetime import datetime
 
-import anthropic
-
 from . import db
-from .llm import MODEL, _client
+from .llm import MODEL, PROVIDER, anthropic_client, gemini_generate
 from .mcp_client import EmailMCP, ToolCallError
 from .realtime import hub
 
@@ -149,11 +147,68 @@ class ChatAgent:
 
     # ---------- main loop
 
+    async def _tool_result(self, name: str, args: dict) -> tuple[object, bool]:
+        """Run a tool; on failure return the error to the model so it can recover or explain."""
+        log.info("tool %s %s", name, json.dumps(args, default=str)[:200])
+        try:
+            return await self._run_tool(name, args), False
+        except (ToolCallError, ValueError, KeyError, TypeError) as e:
+            return f"Error: {e}", True
+
     async def reply(self) -> str:
         """Run the agent on the current chat history (the user's message is already saved)."""
+        if PROVIDER == "gemini":
+            return await self._reply_gemini()
+        return await self._reply_anthropic()
+
+    # ---------- Gemini loop
+
+    async def _reply_gemini(self) -> str:
+        from google.genai import types
+
+        system = self._system()
+        config = types.GenerateContentConfig(
+            system_instruction="\n\n".join(b["text"] for b in system),
+            tools=[types.Tool(function_declarations=[
+                types.FunctionDeclaration(name=t["name"], description=t["description"],
+                                          parameters_json_schema=t["input_schema"]) for t in TOOLS])],
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),  # we run tools ourselves
+        )
+        contents: list = []
+        for m in self._history():   # Gemini roles: user / model; merge same-role neighbours
+            role = "model" if m["role"] == "assistant" else "user"
+            if contents and contents[-1].role == role:
+                contents[-1].parts.append(types.Part.from_text(text=m["content"]))
+            else:
+                contents.append(types.Content(role=role, parts=[types.Part.from_text(text=m["content"])]))
+
+        model = None
+        for _ in range(MAX_TOOL_ROUNDS):
+            # Fallback on overload; once a model answers, stick with it for this reply
+            response, model = await gemini_generate(contents, config, prefer=model)
+            if not response.candidates or not response.candidates[0].content:
+                return "Sorry, I couldn't produce an answer for that one."
+            calls = response.function_calls or []
+            if not calls:
+                return (response.text or "").strip() or "Done."
+
+            contents.append(response.candidates[0].content)   # keep the model's turn (incl. call ids)
+            parts = []
+            for fc in calls:
+                out, is_error = await self._tool_result(fc.name, dict(fc.args or {}))
+                payload = ({"error": out} if is_error
+                           else {"result": json.dumps(out, default=str)[:MAX_TOOL_RESULT_CHARS]})
+                parts.append(types.Part.from_function_response(name=fc.name, response=payload, id=fc.id))
+            contents.append(types.Content(role="user", parts=parts))   # all results in ONE turn
+
+        return "I hit my step limit while working on that - could you narrow it down?"
+
+    # ---------- Claude loop
+
+    async def _reply_anthropic(self) -> str:
         messages = self._history()
         for _ in range(MAX_TOOL_ROUNDS):
-            response = await _client.messages.create(
+            response = await anthropic_client().messages.create(
                 model=MODEL, max_tokens=8000, output_config={"effort": CHAT_EFFORT},
                 system=self._system(), tools=TOOLS, messages=messages,
             )
@@ -168,13 +223,8 @@ class ChatAgent:
 
             results = []
             for tu in tool_uses:
-                log.info("tool %s %s", tu.name, json.dumps(tu.input)[:200])
-                try:
-                    out = await self._run_tool(tu.name, tu.input)
-                    content, is_error = json.dumps(out, default=str)[:MAX_TOOL_RESULT_CHARS], False
-                except (ToolCallError, ValueError, KeyError) as e:
-                    # Tell the model what failed so it can recover or explain - don't crash the chat
-                    content, is_error = f"Error: {e}", True
+                out, is_error = await self._tool_result(tu.name, tu.input)
+                content = out if is_error else json.dumps(out, default=str)[:MAX_TOOL_RESULT_CHARS]
                 results.append({"type": "tool_result", "tool_use_id": tu.id, "content": content, "is_error": is_error})
             messages.append({"role": "user", "content": results})   # all results in ONE message
 
@@ -182,12 +232,16 @@ class ChatAgent:
 
 
 async def safe_reply(agent: ChatAgent) -> str:
+    """Turn LLM/API failures into a friendly chat message instead of a crash."""
     try:
         return await agent.reply()
-    except anthropic.APIConnectionError:
-        return "⚠️ I can't reach the AI service right now. Please try again in a moment."
-    except anthropic.RateLimitError:
-        return "⚠️ I'm being rate limited. Please try again shortly."
-    except anthropic.APIStatusError as e:
+    except Exception as e:
         log.exception("LLM error")
-        return f"⚠️ AI service error ({e.status_code}). Please try again."
+        status = getattr(e, "status_code", None) or getattr(e, "code", None)
+        if status == 429:
+            return "⚠️ I'm being rate limited by the AI service. Please try again in a minute."
+        if status == 400 and "credit" in str(e).lower():
+            return "⚠️ The AI account has no credit left."
+        if status:
+            return f"⚠️ AI service error ({status}). Please try again."
+        return "⚠️ I can't reach the AI service right now. Please try again in a moment."
