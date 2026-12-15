@@ -12,7 +12,7 @@ Tools:
 All tools work on Gmail's "All Mail" folder so UIDs are consistent across
 inbox, sent and archived mail.
 
-Run / test:  mcp dev mcp_server/server.py
+Test:  python scripts/test_mcp.py
 """
 
 import email
@@ -27,7 +27,8 @@ from email.utils import formatdate, make_msgid, parseaddr, parsedate_to_datetime
 from pathlib import Path
 
 from dotenv import load_dotenv
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
@@ -40,7 +41,7 @@ SMTP_PORT = int(os.getenv("SMTP_PORT", "465"))
 MAX_BODY_CHARS = 4000        # cap per email to keep LLM token usage down
 MAX_THREAD_BODY_CHARS = 1500  # smaller cap per message when returning a thread
 
-mcp = FastMCP("email")
+mcp = MCPServer("email")
 
 _folder_cache: dict[str, str] = {}
 
@@ -57,11 +58,11 @@ def _connect() -> imaplib.IMAP4_SSL:
             return conn
         except imaplib.IMAP4.error as e:
             # Auth errors won't fix themselves by retrying
-            raise RuntimeError("IMAP login failed - check EMAIL_ADDRESS / EMAIL_APP_PASSWORD") from e
+            raise ToolError("IMAP login failed - check EMAIL_ADDRESS / EMAIL_APP_PASSWORD") from e
         except OSError as e:
             last_err = e
             time.sleep(2 ** attempt)
-    raise RuntimeError(f"Could not reach mail server after 3 attempts: {last_err}")
+    raise ToolError(f"Could not reach mail server after 3 attempts: {last_err}")
 
 
 def _special_folder(conn, flag: str) -> str:
@@ -75,7 +76,7 @@ def _special_folder(conn, flag: str) -> str:
             m = re.search(r'"([^"]+)"\s*$', line) or re.search(r"(\S+)\s*$", line)
             _folder_cache[flag] = m.group(1)
             return _folder_cache[flag]
-    raise RuntimeError(f"Mailbox with flag {flag} not found")
+    raise ToolError(f"Mailbox with flag {flag} not found")
 
 
 def _open_all_mail(conn, readonly: bool = True):
@@ -246,7 +247,7 @@ def get_email(uid: int) -> dict:
         _open_all_mail(conn)
         result = _fetch_full(conn, [str(uid)], MAX_BODY_CHARS)
         if not result:
-            raise RuntimeError(f"No email with uid {uid}")
+            raise ToolError(f"No email with uid {uid}")
         return result[0]
     finally:
         conn.logout()
@@ -271,7 +272,7 @@ def search_emails(query: str, limit: int = 10) -> list[dict]:
 def get_thread(thread_id: str) -> list[dict]:
     """Get every message in a Gmail thread (thread_id from other tools), oldest first."""
     if not thread_id.isdigit():
-        raise ValueError("thread_id must be numeric")
+        raise ToolError("thread_id must be numeric")
     conn = _connect()
     try:
         _open_all_mail(conn)
@@ -293,7 +294,7 @@ def create_draft(to: str, subject: str, body: str, reply_to_uid: int | None = No
         typ, _ = conn.append(f'"{drafts}"', "\\Draft",
                              imaplib.Time2Internaldate(time.time()), msg.as_bytes())
         if typ != "OK":
-            raise RuntimeError("Failed to save draft")
+            raise ToolError("Failed to save draft")
         return {"saved": True, "to": msg["To"], "subject": msg["Subject"],
                 "message_id": msg["Message-ID"]}
     finally:
@@ -313,11 +314,11 @@ def send_email(to: str, subject: str, body: str, reply_to_uid: int | None = None
             return {"sent": True, "to": msg["To"], "subject": msg["Subject"],
                     "message_id": msg["Message-ID"]}
         except smtplib.SMTPAuthenticationError as e:
-            raise RuntimeError("SMTP login failed - check app password") from e
+            raise ToolError("SMTP login failed - check app password") from e
         except (smtplib.SMTPException, OSError) as e:
             last_err = e
             time.sleep(2 ** attempt)
-    raise RuntimeError(f"Send failed after 3 attempts: {last_err}")
+    raise ToolError(f"Send failed after 3 attempts: {last_err}")
 
 
 if __name__ == "__main__":
